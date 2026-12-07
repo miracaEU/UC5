@@ -2,7 +2,7 @@
 """
 # Project: MIRACA
 # License: MIT License
-# Copyright (c) 2024 miracaEU Contributors
+# Copyright (c) 2026 miracaEU Contributors
 # See LICENSE file for details.
 """
 import os
