@@ -406,8 +406,12 @@ def direct_economic_losses(net, affected_buses):
 
 def indirect_economic_losses(net, outage_duration):
     GDP_loss = 0
-    # Save affected_loads
-    affected_loads = net.load.loc[~net.load["in_service"]]
+    # Affected loads: switched off, or on a bus that the power flow left
+    # without a voltage, i.e. cut off from all supply
+    cut_off_buses = net.res_bus.index[net.res_bus["vm_pu"].isna()]
+    affected_loads = net.load.loc[
+        ~net.load["in_service"] | net.load["bus"].isin(cut_off_buses)
+    ]
 
     folder_path = f"{current_folder}//inputs//geodata_files//loads_lau.geojson"
 

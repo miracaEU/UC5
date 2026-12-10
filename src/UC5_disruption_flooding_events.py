@@ -7,9 +7,12 @@
 """
 
 import os
+import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.colors import Normalize
+from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 import pandas as pd
 import geopandas as gpd
@@ -21,7 +24,9 @@ from shapely.geometry import LineString
 current_folder = os.getcwd()
 
 
-def targeted_disruption(net, net_type, region_geo, targeted_elements, buffer=1000):
+def targeted_disruption(
+    net, net_type, region_geo, targeted_elements, buffer=1000, verbose=False
+):
     """
     Parameters
     ----------
@@ -35,6 +40,8 @@ def targeted_disruption(net, net_type, region_geo, targeted_elements, buffer=100
         Choose either nodes or generators.
     buffer : int, optional
         set buffer in meters. The default is 1 km. Flooding in critical ares can be 3-5 km.
+    verbose : bool, optional
+        If True, print the indices of the affected nodes. Default is False.
 
     Returns
     -------
@@ -85,8 +92,9 @@ def targeted_disruption(net, net_type, region_geo, targeted_elements, buffer=100
 
     # Get affected nodes IDs
     affected_nodes = net_node.loc[node_mask].index
-    print("affected nodes:")
-    print(affected_nodes)
+    if verbose:
+        print("affected nodes:")
+        print(affected_nodes)
 
     if targeted_elements == "nodes":
         # Disable affected junctions
@@ -355,6 +363,335 @@ def plot_historical_affected_regions(sava_lines, countries, rivers, show_plot=Fa
     return affected_polygons
 
 
+""" Static power-flow maps """
+
+# Diverging scale for the change in line loading: blue (less load) <-> red
+# (more load) with a neutral grey midpoint, so "no change" reads as nothing.
+DELTA_CMAP = LinearSegmentedColormap.from_list(
+    "delta_loading", ["#0f4a96", "#6aabf1", "#dcdcdc", "#f3a08f", "#b3202a"]
+)
+
+# Neutral styling for the hazard overlay, so it does not compete with the
+# colour scales of the line / bus results drawn on top of it.
+HAZARD_FILL = "#8c8c8c"
+HAZARD_EDGE = "#4d4d4d"
+
+
+def _load_country_outline():
+    """Slovenian country outline used as backdrop for all UC5 maps."""
+    return pd.read_pickle(f"{current_folder}//inputs//pickle_files//country.pkl")
+
+
+def _line_frame(net):
+    """GeoDataFrame of all lines with their in-service flag and loading (%)."""
+    line_geoms = [LineString(coords) for coords in net.line_geodata["coords"]]
+    lines_all = gpd.GeoDataFrame(
+        net.line_geodata.copy(), geometry=line_geoms, crs="EPSG:4326"
+    )
+    lines_all["in_service"] = (
+        net.line["in_service"].reindex(lines_all.index).astype(bool).values
+    )
+    if not net.res_line.empty and "loading_percent" in net.res_line.columns:
+        lines_all["loading_percent"] = (
+            net.res_line["loading_percent"].reindex(lines_all.index).values
+        )
+    else:
+        lines_all["loading_percent"] = float("nan")
+    return lines_all
+
+
+def _bus_status(net):
+    """Return (connected_idx, disconnected_idx, vm_pu, has_results).
+
+    A bus is "disconnected" if it is out of service. When power-flow results
+    exist, buses left without a solved voltage (NaN) are treated the same way.
+    """
+    if not net.res_bus.empty and "vm_pu" in net.res_bus.columns:
+        vm_pu = net.res_bus["vm_pu"].reindex(net.bus.index)
+    else:
+        vm_pu = pd.Series(index=net.bus.index, dtype=float)
+
+    has_results = vm_pu.notna().any()
+    bus_disconnected = ~net.bus["in_service"].astype(bool)
+    if has_results:
+        bus_disconnected = bus_disconnected | vm_pu.isna()
+    else:
+        vm_pu = vm_pu.fillna(1.0)
+
+    geo_idx = net.bus_geodata.index
+    connected_idx = net.bus.index[~bus_disconnected].intersection(geo_idx)
+    disconnected_idx = net.bus.index[bus_disconnected].intersection(geo_idx)
+    return connected_idx, disconnected_idx, vm_pu, has_results
+
+
+def _draw_disconnected(ax, net, lines_all, disconnected_idx):
+    """Draw lines and buses disconnected by the hazard in black.
+
+    Elements already out of operation in the base model
+    (``net["base_outages"]``, see ``load_network``) are left off the map.
+    """
+    base = net.get("base_outages", {})
+    base_lines = lines_all.index.intersection(base.get("line", []))
+    disconnected_idx = disconnected_idx.difference(base.get("bus", []))
+
+    lines_disconnected = lines_all[~lines_all["in_service"]].drop(index=base_lines)
+    if not lines_disconnected.empty:
+        dseg = [list(geom.coords) for geom in lines_disconnected.geometry]
+        ax.add_collection(
+            LineCollection(
+                dseg,
+                colors="black",
+                linewidths=1.6,
+                zorder=2,
+                label="Disconnected line",
+            ),
+            autolim=False,
+        )
+    if len(disconnected_idx) > 0:
+        ax.scatter(
+            net.bus_geodata.loc[disconnected_idx, "x"],
+            net.bus_geodata.loc[disconnected_idx, "y"],
+            color="black",
+            s=45,
+            zorder=3,
+            label="Disconnected bus",
+        )
+
+
+def hazard_zone(region_geo, buffer_m):
+    """Hazard footprint used to select affected substations, in EPSG:4326.
+
+    Mirrors the selection in ``targeted_disruption``: the region is projected to
+    EPSG:3857, buffered by ``buffer_m`` and merged into a single shape.
+    """
+    region_geo = gpd.GeoDataFrame(
+        region_geo, geometry=region_geo.geometry, crs="EPSG:4326"
+    )
+    zone = unary_union(region_geo.to_crs(epsg=3857).buffer(buffer_m))
+    return gpd.GeoSeries([zone], crs="EPSG:3857").to_crs(epsg=4326)
+
+
+def _draw_hazards(ax, net, flood_zones=None, landslide_buses=None):
+    """Shade flood hazard zones and circle substations failed by a landslide."""
+    handles = []
+    for zone in flood_zones or []:
+        zone.plot(
+            ax=ax,
+            facecolor=HAZARD_FILL,
+            alpha=0.22,
+            edgecolor="none",
+            zorder=0.5,
+        )
+        zone.boundary.plot(
+            ax=ax, color=HAZARD_EDGE, linewidth=0.9, linestyle="--", zorder=0.6
+        )
+    if flood_zones:
+        handles.append(
+            Patch(
+                facecolor=HAZARD_FILL,
+                alpha=0.4,
+                edgecolor=HAZARD_EDGE,
+                linestyle="--",
+                label="Flood hazard zone",
+            )
+        )
+
+    if landslide_buses:
+        wanted = {str(n).lower() for n in landslide_buses}
+        mask = net.bus["name"].astype(str).str.lower().isin(wanted)
+        idx = net.bus.index[mask].intersection(net.bus_geodata.index)
+        if len(idx) > 0:
+            ax.scatter(
+                net.bus_geodata.loc[idx, "x"],
+                net.bus_geodata.loc[idx, "y"],
+                s=420,
+                facecolors="none",
+                edgecolors=HAZARD_EDGE,
+                linewidths=2.2,
+                zorder=5,
+            )
+            handles.append(
+                Line2D(
+                    [],
+                    [],
+                    marker="o",
+                    linestyle="none",
+                    markersize=13,
+                    markerfacecolor="none",
+                    markeredgecolor=HAZARD_EDGE,
+                    markeredgewidth=2.2,
+                    label="Landslide (failed substation)",
+                )
+            )
+    return handles
+
+
+def _finish_map(ax, title, extra_handles=()):
+    ax.set_title(title, fontsize=14)
+    ax.set_xlabel("Longitude")
+    ax.set_ylabel("Latitude")
+    ax.grid(True)
+    ax.margins(0.02)  # trim padding between the network and the axes frame
+    # Let the map fill the axes box (no aspect-driven side gap). The figure size
+    # is chosen to match Slovenia's ~1.5:1 footprint, so proportions stay close
+    # to geographic without leaving whitespace around the network.
+    ax.set_aspect("auto")
+
+    handles, _ = ax.get_legend_handles_labels()
+    handles = list(handles) + list(extra_handles)
+    if handles:
+        ax.legend(handles=handles, loc="upper right")
+
+
+def _draw_power_flow(
+    ax,
+    net,
+    title,
+    v_min=0.9,
+    v_max=1.1,
+    load_min=0,
+    load_max=100,
+    cmap="jet",
+    flood_zones=None,
+    landslide_buses=None,
+):
+    """Draw the power-flow state of ``net`` (bus voltage + line loading) on ``ax``."""
+    fig = ax.figure
+    country = _load_country_outline()
+    connected_idx, disconnected_idx, vm_pu, has_results = _bus_status(net)
+    if not has_results:
+        print(
+            "[plot_power_flow_static] No res_bus voltages found - "
+            "showing network topology only (run a power flow / OPF first)."
+        )
+    lines_all = _line_frame(net)
+    lines_active = lines_all[lines_all["in_service"]]
+
+    # Country boundary (also fixes the map extent for the collections below)
+    country.boundary.plot(ax=ax, color="black", linewidth=1)
+    hazard_handles = _draw_hazards(ax, net, flood_zones, landslide_buses)
+
+    # Active lines coloured by loading (blue -> red). Built as a matplotlib
+    # LineCollection (added with autolim=False) rather than geopandas' column
+    # plotting, which triggers a transform-recursion crash on matplotlib 3.8.
+    line_cl = None
+    if not lines_active.empty:
+        loading_vals = lines_active["loading_percent"].fillna(0.0).to_numpy()
+        segments = [list(geom.coords) for geom in lines_active.geometry]
+        line_cl = LineCollection(
+            segments,
+            cmap=cmap,
+            norm=Normalize(vmin=load_min, vmax=load_max),
+            linewidths=1.4,
+            zorder=1,
+        )
+        line_cl.set_array(loading_vals)
+        ax.add_collection(line_cl, autolim=False)
+
+    _draw_disconnected(ax, net, lines_all, disconnected_idx)
+
+    # Connected buses coloured by voltage (blue -> red)
+    sc = None
+    if len(connected_idx) > 0:
+        sc = ax.scatter(
+            net.bus_geodata.loc[connected_idx, "x"],
+            net.bus_geodata.loc[connected_idx, "y"],
+            c=vm_pu.loc[connected_idx],
+            cmap=cmap,
+            vmin=v_min,
+            vmax=v_max,
+            s=45,
+            edgecolor="black",
+            linewidth=0.2,
+            zorder=4,
+        )
+
+    _finish_map(ax, title, hazard_handles)
+
+    # Two colour bars (bus voltage + line loading), mirroring pf_res_plotly.
+    # An axes divider makes each bar exactly as tall as the map without
+    # extending the figure; the gap before the second bar leaves room for the
+    # first bar's tick labels so the two bars and labels never overlap.
+    divider = make_axes_locatable(ax)
+    cax_v = divider.append_axes("right", size="3.5%", pad=0.12)
+    cax_l = divider.append_axes("right", size="3.5%", pad=0.8)
+    if sc is not None:
+        fig.colorbar(sc, cax=cax_v).set_label("Bus Voltage [p.u.]")
+    else:
+        cax_v.axis("off")
+    if line_cl is not None:
+        fig.colorbar(line_cl, cax=cax_l).set_label("Line Loading [%]")
+    else:
+        cax_l.axis("off")
+
+
+def _draw_loading_delta(
+    ax, net, loading_ref, title, vlim=None, flood_zones=None, landslide_buses=None
+):
+    """Draw the change in line loading (now minus ``loading_ref``) on ``ax``.
+
+    Lines are coloured on a diverging blue-grey-red scale and drawn thicker the
+    larger the change, so rerouted corridors stand out while unaffected lines
+    recede. Disconnected elements are black, as in the power-flow map.
+    """
+    fig = ax.figure
+    country = _load_country_outline()
+    connected_idx, disconnected_idx, _, _ = _bus_status(net)
+    lines_all = _line_frame(net)
+    lines_active = lines_all[lines_all["in_service"]].copy()
+
+    ref = loading_ref.reindex(lines_active.index).fillna(0.0)
+    delta = (lines_active["loading_percent"].fillna(0.0) - ref).to_numpy()
+
+    if vlim is None:
+        peak = np.nanpercentile(np.abs(delta), 99) if len(delta) else 0.0
+        vlim = max(5.0, 5.0 * np.ceil(peak / 5.0))
+
+    country.boundary.plot(ax=ax, color="black", linewidth=1)
+    hazard_handles = _draw_hazards(ax, net, flood_zones, landslide_buses)
+
+    line_cl = None
+    if not lines_active.empty:
+        widths = 0.8 + 2.4 * np.clip(np.abs(delta) / vlim, 0, 1)
+        segments = [list(geom.coords) for geom in lines_active.geometry]
+        line_cl = LineCollection(
+            segments,
+            cmap=DELTA_CMAP,
+            norm=Normalize(vmin=-vlim, vmax=vlim),
+            linewidths=widths,
+            zorder=1,
+        )
+        line_cl.set_array(delta)
+        ax.add_collection(line_cl, autolim=False)
+
+    _draw_disconnected(ax, net, lines_all, disconnected_idx)
+
+    # Connected buses only as small neutral dots for orientation.
+    if len(connected_idx) > 0:
+        ax.scatter(
+            net.bus_geodata.loc[connected_idx, "x"],
+            net.bus_geodata.loc[connected_idx, "y"],
+            color="#9a9a9a",
+            s=12,
+            zorder=4,
+        )
+
+    _finish_map(ax, title, hazard_handles)
+
+    # Same divider layout as the power-flow map (two bar slots), so both maps
+    # in a stacked figure have exactly the same width and extent.
+    divider = make_axes_locatable(ax)
+    cax = divider.append_axes("right", size="3.5%", pad=0.12)
+    spacer = divider.append_axes("right", size="3.5%", pad=0.8)
+    spacer.axis("off")
+    if line_cl is not None:
+        clipped = np.nanmax(np.abs(delta)) > vlim if len(delta) else False
+        cbar = fig.colorbar(line_cl, cax=cax, extend="both" if clipped else "neither")
+        cbar.set_label("Change in line loading [%-points]")
+    else:
+        cax.axis("off")
+
+
 def plot_power_flow_static(
     net,
     title="Power Flow Simulation Results",
@@ -363,6 +700,8 @@ def plot_power_flow_static(
     load_min=0,
     load_max=100,
     cmap="jet",
+    flood_zones=None,
+    landslide_buses=None,
 ):
     """
     Static (matplotlib) map of the current power-flow state.
@@ -394,143 +733,87 @@ def plot_power_flow_static(
         Line-loading bounds (%) for the line colour scale. Default 0-100.
     cmap : str
         Matplotlib colormap (default "jet": blue = low, red = high).
+    flood_zones : list of GeoSeries, optional
+        Flood hazard footprints to shade (see ``hazard_zone``).
+    landslide_buses : list of str, optional
+        Names of substations failed by a landslide, circled on the map.
     """
-    # --- Country outline (same source as the other UC5 map plots) -----------
-    country = pd.read_pickle(f"{current_folder}//inputs//pickle_files//country.pkl")
-
-    # --- Bus voltages and disconnection status ------------------------------
-    if not net.res_bus.empty and "vm_pu" in net.res_bus.columns:
-        vm_pu = net.res_bus["vm_pu"].reindex(net.bus.index)
-    else:
-        vm_pu = pd.Series(index=net.bus.index, dtype=float)
-
-    has_results = vm_pu.notna().any()
-
-    # A bus is "disconnected" if it is out of service. When power-flow results
-    # exist, buses left without a solved voltage (NaN) are treated the same way.
-    bus_disconnected = ~net.bus["in_service"].astype(bool)
-    if has_results:
-        bus_disconnected = bus_disconnected | vm_pu.isna()
-    else:
-        print(
-            "[plot_power_flow_static] No res_bus voltages found - "
-            "showing network topology only (run a power flow / OPF first)."
-        )
-        vm_pu = vm_pu.fillna(1.0)
-
-    geo_idx = net.bus_geodata.index
-    connected_idx = net.bus.index[~bus_disconnected].intersection(geo_idx)
-    disconnected_idx = net.bus.index[bus_disconnected].intersection(geo_idx)
-
-    # --- Lines: loading (%) and disconnection status ------------------------
-    line_geoms = [LineString(coords) for coords in net.line_geodata["coords"]]
-    lines_all = gpd.GeoDataFrame(
-        net.line_geodata.copy(), geometry=line_geoms, crs="EPSG:4326"
-    )
-    lines_all["in_service"] = net.line["in_service"].reindex(lines_all.index).values
-
-    if not net.res_line.empty and "loading_percent" in net.res_line.columns:
-        lines_all["loading_percent"] = (
-            net.res_line["loading_percent"].reindex(lines_all.index).values
-        )
-    else:
-        lines_all["loading_percent"] = float("nan")
-
-    lines_active = lines_all[lines_all["in_service"]].copy()
-    lines_disconnected = lines_all[~lines_all["in_service"]]
-
-    # --- Plot ---------------------------------------------------------------
     # Figure aspect chosen to match Slovenia's wide/short footprint so the map
     # fills the axes instead of leaving large empty bands top and bottom.
     fig, ax = plt.subplots(figsize=(12, 7))
+    _draw_power_flow(
+        ax,
+        net,
+        title,
+        v_min=v_min,
+        v_max=v_max,
+        load_min=load_min,
+        load_max=load_max,
+        cmap=cmap,
+        flood_zones=flood_zones,
+        landslide_buses=landslide_buses,
+    )
+    plt.show()
 
-    # Country boundary (also fixes the map extent for the collections below)
-    country.boundary.plot(ax=ax, color="black", linewidth=1)
 
-    # Active lines coloured by loading (blue -> red). Built as a matplotlib
-    # LineCollection (added with autolim=False) rather than geopandas' column
-    # plotting, which triggers a transform-recursion crash on matplotlib 3.8.
-    line_cl = None
-    if not lines_active.empty:
-        loading_vals = lines_active["loading_percent"].fillna(0.0).to_numpy()
-        segments = [list(geom.coords) for geom in lines_active.geometry]
-        line_cl = LineCollection(
-            segments,
-            cmap=cmap,
-            norm=Normalize(vmin=load_min, vmax=load_max),
-            linewidths=1.4,
-            zorder=1,
+def plot_disruption_impact(
+    net,
+    loading_ref,
+    flood_zones=None,
+    landslide_buses=None,
+    suptitle=None,
+    show_power_flow=False,
+):
+    """
+    Map of the network during the disruption, one figure per scenario.
+
+    Lines are coloured by the change in loading compared with the intact
+    network at the same hour (``loading_ref``), i.e. where the power flow was
+    rerouted to. Disconnected elements are black and the hazard area is shown
+    (shaded flood zone and/or circled landslide substation).
+
+    With ``show_power_flow=True`` a second map is stacked below it: the
+    rerouted power flow itself (bus voltage and line loading), as drawn by
+    ``plot_power_flow_static``.
+    """
+    delta_title = "Change in line loading compared with the intact network"
+
+    if not show_power_flow:
+        # Figure aspect matches Slovenia's footprint, like the baseline map.
+        fig, ax = plt.subplots(figsize=(12, 7))
+        _draw_loading_delta(
+            ax,
+            net,
+            loading_ref,
+            f"{suptitle}\n{delta_title}" if suptitle else delta_title,
+            flood_zones=flood_zones,
+            landslide_buses=landslide_buses,
         )
-        line_cl.set_array(loading_vals)
-        ax.add_collection(line_cl, autolim=False)
+        plt.show()
+        return
 
-    # Disconnected lines in black
-    if not lines_disconnected.empty:
-        dseg = [list(geom.coords) for geom in lines_disconnected.geometry]
-        ax.add_collection(
-            LineCollection(
-                dseg,
-                colors="black",
-                linewidths=1.6,
-                zorder=2,
-                label="Disconnected line",
-            ),
-            autolim=False,
-        )
-
-    # Disconnected buses in black
-    if len(disconnected_idx) > 0:
-        ax.scatter(
-            net.bus_geodata.loc[disconnected_idx, "x"],
-            net.bus_geodata.loc[disconnected_idx, "y"],
-            color="black",
-            s=45,
-            zorder=3,
-            label="Disconnected bus",
-        )
-
-    # Connected buses coloured by voltage (blue -> red)
-    sc = None
-    if len(connected_idx) > 0:
-        sc = ax.scatter(
-            net.bus_geodata.loc[connected_idx, "x"],
-            net.bus_geodata.loc[connected_idx, "y"],
-            c=vm_pu.loc[connected_idx],
-            cmap=cmap,
-            vmin=v_min,
-            vmax=v_max,
-            s=45,
-            edgecolor="black",
-            linewidth=0.2,
-            zorder=4,
-        )
-
-    ax.set_title(title, fontsize=14)
-    ax.set_xlabel("Longitude")
-    ax.set_ylabel("Latitude")
-    ax.grid(True)
-    ax.margins(0.02)  # trim padding between the network and the axes frame
-    # Let the map fill the axes box (no aspect-driven side gap). The figure size
-    # is chosen to match Slovenia's ~1.5:1 footprint, so proportions stay close
-    # to geographic without leaving whitespace around the network.
-    ax.set_aspect("auto")
-
-    handles, _ = ax.get_legend_handles_labels()
-    if handles:
-        ax.legend(loc="upper right")
-
-    # Two colour bars (bus voltage + line loading), mirroring pf_res_plotly.
-    # An axes divider makes each bar exactly as tall as the map without
-    # extending the figure; the gap before the second bar leaves room for the
-    # first bar's tick labels so the two bars and labels never overlap.
-    divider = make_axes_locatable(ax)
-    if sc is not None:
-        cax_v = divider.append_axes("right", size="3.5%", pad=0.12)
-        cbar_v = fig.colorbar(sc, cax=cax_v)
-        cbar_v.set_label("Bus Voltage [p.u.]")
-    if line_cl is not None:
-        cax_l = divider.append_axes("right", size="3.5%", pad=0.8)
-        cbar_l = fig.colorbar(line_cl, cax=cax_l)
-        cbar_l.set_label("Line Loading [%]")
-
+    fig, (ax_top, ax_bot) = plt.subplots(
+        2, 1, figsize=(12, 14), sharex=True, sharey=True
+    )
+    _draw_loading_delta(
+        ax_top,
+        net,
+        loading_ref,
+        delta_title,
+        flood_zones=flood_zones,
+        landslide_buses=landslide_buses,
+    )
+    _draw_power_flow(
+        ax_bot,
+        net,
+        "Rerouted power flow during the disruption",
+        flood_zones=flood_zones,
+        landslide_buses=landslide_buses,
+    )
+    # sharex hides the top x tick labels; keep the axis label tidy too.
+    ax_top.set_xlabel("")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=16)
+    # Leave a band at the top so the figure title clears the first map title.
+    fig.tight_layout(rect=(0, 0, 1, 0.975))
     plt.show()

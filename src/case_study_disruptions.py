@@ -8,6 +8,8 @@
 import os
 import sys
 import geopandas as gpd
+import pandas as pd
+import pandapower as pp
 from pathlib import Path
 from UC5_disruption_flooding_events import (
     targeted_disruption,
@@ -15,7 +17,13 @@ from UC5_disruption_flooding_events import (
     plot_historical_affected_regions,
     plot_disabled_elements,
     plot_power_flow_static,
+    plot_disruption_impact,
+    hazard_zone,
 )
+from pandapower.topology import unsupplied_buses
+from time_series_calculations import time_series_calculations
+from risk_assesment import scenario_summary
+from settings import fix_geodata
 
 if __name__ == "__main__":
     current_folder = Path(__file__).resolve().parent
@@ -88,6 +96,8 @@ def create_disruption(
     elements="nodes",
     region="upper",
     buffer=5,
+    verbose=False,
+    plot=False,
 ):
     """
     Simulates a disruption in a specified region of the power network.
@@ -108,11 +118,16 @@ def create_disruption(
     buffer : int or float, optional
         A numerical value representing the buffer zone around the region of disruption.
         This can be used to expand the affected area. Default is 5 (km).
+    verbose : bool, optional
+        If True, print the affected nodes and the new slack generator.
+    plot : bool, optional
+        If True, show the "affected regions and infrastructure" map.
 
     Returns
     -------
-    None
-        This function modifies the input network in-place and does not return a value.
+    GeoSeries or None
+        The hazard footprint (region buffered by ``buffer``) in EPSG:4326, for
+        plotting. The network is modified in-place. None if no disruption.
     """
 
     if automatic:
@@ -193,28 +208,20 @@ def create_disruption(
             region_geo=region_geo,
             targeted_elements=target_elements,
             buffer=target_buffer * 1000,
+            verbose=verbose,
         )
 
         affected_nodes_geodata = distruption[0]
         affected_connections_geodata = distruption[1]
 
-        if target_elements == "nodes":
+        if plot:
             plot_affected_regions(
                 net=net,
                 place=sava_lines,
                 nodes=affected_nodes_geodata,
                 connections=affected_connections_geodata,
                 countries=countries_to_filter,
-                type_="nodes",
-            )
-        else:
-            plot_affected_regions(
-                net=net,
-                place=sava_lines,
-                nodes=affected_nodes_geodata,
-                connections=affected_connections_geodata,
-                countries=countries_to_filter,
-                type_="generators",
+                type_=target_elements,
             )
 
         """ x.3 Reasign the slack generator """
@@ -239,9 +246,10 @@ def create_disruption(
                 best_gen_idx = valid_gens["max_p_mw"].idxmax()
                 best_gen = net.gen.loc[best_gen_idx]
                 net.gen.at[best_gen_idx, "slack"] = True
-                print(
-                    f"Best generator index: {best_gen_idx}, max_p_mw: {best_gen['max_p_mw']}"
-                )
+                if verbose:
+                    print(
+                        f"Best generator index: {best_gen_idx}, max_p_mw: {best_gen['max_p_mw']}"
+                    )
             else:
                 print("No generators connected to in-service buses.")
 
@@ -256,9 +264,12 @@ def create_disruption(
             best_gen_idx = valid_gens["max_p_mw"].idxmax()
             best_gen = net.gen.loc[best_gen_idx]
             net.gen.at[best_gen_idx, "slack"] = True
-            print(
-                f"Best generator index: {best_gen_idx}, max_p_mw: {best_gen['max_p_mw']}"
-            )
+            if verbose:
+                print(
+                    f"Best generator index: {best_gen_idx}, max_p_mw: {best_gen['max_p_mw']}"
+                )
+
+        return hazard_zone(region_geo, target_buffer * 1000)
 
 
 """ Combine and export the disruption simulation results """
@@ -289,6 +300,138 @@ def combine_res_and_export(
     merged_df.to_excel(title, index=False)
 
 
+# Flooding schedule per scenario: (first hour of the event in load_profiles,
+# Sava region hit). "all" hits the three regions one after the other.
+FLOOD_EVENTS = {
+    "upper": [(36, "upper")],
+    "middle": [(24, "middle")],
+    "lower": [(48, "lower")],
+    "all": [(12, "upper"), (24, "middle"), (48, "lower")],
+}
+
+FLOOD_OUTPUT_FILES = {
+    "upper": "DC_OPF_results_upper_Sava.xlsx",
+    "middle": "DC_OPF_results_middle_Sava.xlsx",
+    "lower": "DC_OPF_results_lower_Sava.xlsx",
+    "all": "DC_OPF_results_Sava_all.xlsx",
+}
+
+# Default hour at which the landslide (single point of failure) hits the
+# substation when it is simulated on its own.
+SPOF_START_HOUR = 36
+
+
+def flood_start_hour(region):
+    """Hour (index into load_profiles) at which the flood in ``region`` starts."""
+    return FLOOD_EVENTS.get(region, FLOOD_EVENTS["all"])[0][0]
+
+
+def _run_event_sequence(
+    net,
+    load_profiles,
+    time_series_calculations,
+    events,
+    after_baseline=None,
+    show_baseline=False,
+    plot_impact=True,
+    suptitle=None,
+    show_power_flow=False,
+):
+    """
+    Run the baseline, then apply each hazard event and continue the time series.
+
+    Parameters
+    ----------
+    events : list of (int, callable)
+        ``(start_hour, apply)`` pairs, sorted by hour. ``apply(net, hazards)``
+        disables the affected elements and records what to draw in the
+        ``hazards`` dict (keys ``flood_zones`` and ``landslide_buses``).
+    after_baseline : callable, optional
+        Called with ``net`` once the baseline period has been simulated.
+    plot_impact : bool
+        If True, map the change in line loading compared with the intact
+        network.
+    show_power_flow : bool
+        If True, also map the rerouted power flow below the change map.
+
+    The intact network is always simulated over the same hours as well, so
+    that the impact of the hazard can be separated from what already happens
+    without it (e.g. demand at buses that are unsupplied in the base model).
+
+    Returns
+    -------
+    (pf_results_before, pf_results_after, pf_results_reference) : tuple
+        ``pf_results_reference`` covers the same hours as
+        ``pf_results_after``, for the network without the hazard.
+    """
+    first_start = events[0][0]
+
+    pf_results_before = time_series_calculations(
+        load_profiles[0:first_start], net, "DC OPF"
+    )
+    if after_baseline is not None:
+        after_baseline(net)
+    if show_baseline:
+        plot_power_flow_static(net, title="Baseline power flow before interruption")
+
+    # Snapshot of the intact network: the reference for the hazard impact.
+    net_ref = net.deepcopy()
+
+    hazards = {"flood_zones": [], "landslide_buses": []}
+    pf_results_after = []
+    for k, (start, apply_event) in enumerate(events):
+        end = events[k + 1][0] if k + 1 < len(events) else None
+        apply_event(net, hazards)
+        pf_results_after.append(
+            time_series_calculations(load_profiles[start:end], net, "DC OPF")
+        )
+    pf_results_after = (
+        pd.concat(pf_results_after, axis=0)
+        .sort_values("time_step")
+        .reset_index(drop=True)
+    )
+
+    # Same hours, no hazard: removes the daily load cycle from the change.
+    pf_results_reference = time_series_calculations(
+        load_profiles[first_start:], net_ref, "DC OPF"
+    )
+
+    if plot_impact:
+        last_hour = pd.Timestamp(load_profiles.index[-1])
+        title = suptitle or "Network during the disruption"
+        plot_disruption_impact(
+            net,
+            net_ref.res_line["loading_percent"],
+            flood_zones=hazards["flood_zones"],
+            landslide_buses=hazards["landslide_buses"],
+            suptitle=f"{title} ({last_hour:%Y-%m-%d %H:%M} UTC)",
+            show_power_flow=show_power_flow,
+        )
+
+    return pf_results_before, pf_results_after, pf_results_reference
+
+
+def _export_with_reference(
+    pf_results_before, pf_results_after, pf_results_reference, output_file, load_profiles
+):
+    """Export the scenario results and, next to them, the intact-network run."""
+    combine_res_and_export(
+        pf_results_before, pf_results_after, output_file, pd, load_profiles
+    )
+    combine_res_and_export(
+        pf_results_before,
+        pf_results_reference,
+        reference_file_for(output_file),
+        pd,
+        load_profiles,
+    )
+
+
+def reference_file_for(output_file):
+    """Name of the intact-network results that belong to ``output_file``."""
+    return output_file.replace(".xlsx", "_reference.xlsx")
+
+
 def run_predefined_simulation(
     net,
     folder_basename,
@@ -299,228 +442,82 @@ def run_predefined_simulation(
     time_series_calculations,
     regions="all",
     disrupted_node_names=None,
+    show_baseline=False,
+    plot_impact=True,
+    output_file=None,
+    verbose=False,
+    suptitle=None,
+    show_power_flow=False,
 ):
-    if regions == "upper":
+    """
+    Flood one (or all) Sava regions, optionally together with a landslide.
 
-        time_series_short = load_profiles[0:36]
+    ``regions`` is "upper", "middle", "lower" or "all" (anything else is
+    treated as "all"). ``disrupted_node_names`` are substations failed by a
+    landslide at the same moment as the (first) flood. Results are exported to
+    ``output_file`` (default: ``FLOOD_OUTPUT_FILES[regions]``).
+    """
+    if regions not in FLOOD_EVENTS:
+        regions = "all"
+    if output_file is None:
+        output_file = FLOOD_OUTPUT_FILES[regions]
 
-        pf_results_before = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Baseline power flow before interruption")
+    def flood(region, with_landslide):
+        def apply_event(net, hazards):
+            zone = create_disruption(
+                net,
+                folder_basename,
+                countries_to_filter,
+                automatic=True,
+                elements="nodes",
+                region=region,
+                buffer=5,
+                verbose=verbose,
+            )
+            hazards["flood_zones"].append(zone)
+            if with_landslide and disrupted_node_names is not None:
+                # Optional manual node disruptions (by bus name), applied in
+                # addition to the flooding disruption.
+                apply_node_outage_by_name(net, disrupted_node_names, verbose=verbose)
+                hazards["landslide_buses"] += _as_list(disrupted_node_names)
 
-        # UC5 simulation through the sava river time-dependant flow
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="upper",
-            buffer=5,
-        )
+        return apply_event
 
-        
-        # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-        apply_node_outage_by_name(net, disrupted_node_names)
+    events = [
+        (start, flood(region, with_landslide=(k == 0)))
+        for k, (start, region) in enumerate(FLOOD_EVENTS[regions])
+    ]
 
-        #plot_disabled_elements(net)
+    pf_results_before, pf_results_after, pf_results_reference = _run_event_sequence(
+        net,
+        load_profiles,
+        time_series_calculations,
+        events,
+        show_baseline=show_baseline,
+        plot_impact=plot_impact,
+        suptitle=suptitle,
+        show_power_flow=show_power_flow,
+    )
 
-        # Upper sava river - 2017 example - using existing load profiles
-        time_series_short = load_profiles[
-            36:
-        ]  # First 36 hours of the month and the rest days period
+    _export_with_reference(
+        pf_results_before,
+        pf_results_after,
+        pf_results_reference,
+        output_file,
+        load_profiles,
+    )
+    return pf_results_after
 
-        pf_results_after = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
 
-        # Export resuts
-        combine_res_and_export(
-            pf_results_before,
-            pf_results_after,
-            "DC_OPF_results_upper_Sava.xlsx",
-            pd,
-            load_profiles,
-        )
+def _as_list(names):
+    if names is None:
+        return []
+    if isinstance(names, str):
+        return [names]
+    return list(names)
 
-    elif regions == "middle":
 
-        time_series_short = load_profiles[0:24]
-
-        pf_results_before = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Baseline power flow before interruption")
-
-        # UC5 simulation through the sava river time-dependant flow
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="middle",
-            buffer=5,
-        )
-
-        # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-        apply_node_outage_by_name(net, disrupted_node_names)
-
-        #plot_disabled_elements(net)
-
-        # Middle sava  - 2023 example
-        time_series_short = load_profiles[24:]
-
-        pf_results_after = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
-
-        # Export results
-        combine_res_and_export(
-            pf_results_before,
-            pf_results_after,
-            "DC_OPF_results_middle_Sava.xlsx",
-            pd,
-            load_profiles,
-        )
-
-    elif regions == "lower":
-
-        # Lower region - 2023 flooding - using 2020 data
-        time_series_short = load_profiles[0:48]
-
-        pf_results_before = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Baseline power flow before interruption")
-
-        # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-        apply_node_outage_by_name(net, disrupted_node_names)
-
-        #plot_disabled_elements(net)
-
-        # UC5 simulation through the sava river time-dependant flow
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="lower",
-            buffer=5,
-        )
-
-        # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-        apply_node_outage_by_name(net, disrupted_node_names)
-
-        #plot_disabled_elements(net)
-
-        # Lower sava  - 2023 example
-        time_series_short = load_profiles[48:]
-
-        pf_results_after = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
-
-        # Export results
-        combine_res_and_export(
-            pf_results_before,
-            pf_results_after,
-            "DC_OPF_results_lower_Sava.xlsx",
-            pd,
-            load_profiles,
-        )
-    else:
-        """UC5 simulation through the sava river time-dependant flow"""
-        time_series_short = load_profiles[0:12]
-
-        pf_results_before = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Baseline power flow before interruption")
-
-        # 1. Upper region
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="upper",
-            buffer=5,
-        )
-
-        # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-        apply_node_outage_by_name(net, disrupted_node_names)
-
-        #plot_disabled_elements(net)
-
-        time_series_short = load_profiles[12:24]
-
-        pf_results_1 = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
-
-        # 2. Middle region
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="middle",
-            buffer=5,
-        )
-        time_series_short = load_profiles[24:48]
-
-        pf_results_2 = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
-
-        # 3. Lower region
-        create_disruption(
-            net,
-            folder_basename,
-            countries_to_filter,
-            automatic=True,
-            elements="nodes",
-            region="lower",
-            buffer=5,
-        )
-        time_series_short = load_profiles[48:]
-
-        pf_results_3 = time_series_calculations(time_series_short, net, "DC OPF")
-        #pf_res_plotly(net)
-        # Static counterpart of the interactive plot above — renders on GitHub
-        # and in the Jupyter Book (see plot_power_flow_static docstring).
-        plot_power_flow_static(net, title="Rerouted power flow during the disruption")
-
-        pf_results = (
-            pd.concat([pf_results_1, pf_results_2, pf_results_3], axis=0)
-            .sort_values("time_step")
-            .reset_index(drop=True)
-        )
-
-        combine_res_and_export(
-            pf_results_before, pf_results, "DC_OPF_results_Sava_all.xlsx"
-        )
-
-def apply_node_outage_by_name(net, node_names, verbose=True):
+def apply_node_outage_by_name(net, node_names, verbose=False):
     """
     Disables one or more buses by their names and updates connected elements.
     This mirrors the logic you use after a node-based flooding disruption
@@ -667,44 +664,44 @@ def single_point_of_failure(
     time_series_calculations,
     regions="all",
     disrupted_node_names=None,
+    show_baseline=False,
+    plot_impact=True,
+    output_file="DC_OPF_results_SPOF.xlsx",
+    verbose=False,
+    suptitle=None,
+    show_power_flow=False,
+    start_hour=SPOF_START_HOUR,
 ):
+    """
+    A landslide disables the substation(s) ``disrupted_node_names`` at hour
+    ``start_hour``. ``regions`` is unused and kept for compatibility.
+    """
 
-    time_series_short = load_profiles[0:36]
+    def landslide(net, hazards):
+        # Optional manual node disruptions (by bus name)
+        apply_node_outage_by_name(net, disrupted_node_names, verbose=verbose)
+        hazards["landslide_buses"] += _as_list(disrupted_node_names)
 
-    pf_results_before = time_series_calculations(time_series_short, net, "DC OPF")
-
-    #enable all nodes and edges in the network for consitent plotting
-    enable_all_elements(net) 
-    
-    #pf_res_plotly(net)
-    # Static counterpart of the interactive plot above — renders on GitHub
-    # and in the Jupyter Book (see plot_power_flow_static docstring).
-    plot_power_flow_static(net, title="Baseline power flow before interruption")
-
-    # Optional manual node disruptions (by bus name) — applied in addition to the flooding disruption
-    apply_node_outage_by_name(net, disrupted_node_names)
-
-    plot_disabled_elements(net)
-
-    # Upper sava river - 2017 example - using existing load profiles
-    time_series_short = load_profiles[
-        36:
-    ]  # First 36 hours of the month and the rest days period
-
-    pf_results_after = time_series_calculations(time_series_short, net, "DC OPF")
-    #pf_res_plotly(net)
-    # Static counterpart of the interactive plot above — renders on GitHub
-    # and in the Jupyter Book (see plot_power_flow_static docstring).
-    plot_power_flow_static(net, title="Rerouted power flow during the disruption")
+    pf_results_before, pf_results_after, pf_results_reference = _run_event_sequence(
+        net,
+        load_profiles,
+        time_series_calculations,
+        [(start_hour, landslide)],
+        show_baseline=show_baseline,
+        plot_impact=plot_impact,
+        suptitle=suptitle,
+        show_power_flow=show_power_flow,
+    )
 
     # Export resuts
-    combine_res_and_export(
+    _export_with_reference(
         pf_results_before,
         pf_results_after,
-        "DC_OPF_results_SPOF.xlsx",
-        pd,
+        pf_results_reference,
+        output_file,
         load_profiles,
     )
+    return pf_results_after
 
 
 def enable_all_elements(net, verbose=True):
@@ -742,3 +739,135 @@ def enable_all_elements(net, verbose=True):
         net.shunt["in_service"] = True
     if hasattr(net, "storage"):
         net.storage["in_service"] = True
+
+
+""" Notebook-level helpers: one call per scenario """
+
+
+def load_network(folder_basename):
+    """Load the intact UC5 pandapower network and prepare its geodata.
+
+    Elements that are already out of operation in the base model are recorded
+    with ``mark_base_outages``, so maps and indicators can tell them apart
+    from the elements lost to a hazard.
+    """
+    net = pp.from_pickle(
+        os.path.join(folder_basename, "inputs", "pickle_files", "uc5_network.p")
+    )
+    fix_geodata(net)
+    mark_base_outages(net)
+    return net
+
+
+def mark_base_outages(net):
+    """
+    Record which elements are out of operation before any hazard.
+
+    The UC5 base model has lines switched off (``in_service=False``) without
+    any status information, and some buses are left without supply as a
+    result. They are stored in ``net["base_outages"]``:
+    ``{"line": [...], "bus": [...]}``.
+    """
+    net["base_outages"] = {
+        "line": list(net.line.index[~net.line["in_service"].astype(bool)]),
+        "bus": sorted(int(b) for b in unsupplied_buses(net)),
+    }
+
+
+def plot_baseline(net, load_profiles, n_hours=48):
+    """
+    Show the power flow of the intact network after ``n_hours`` of the period.
+
+    Runs on a copy, so ``net`` itself is left untouched.
+    """
+    net_base = net.deepcopy()
+    time_series_calculations(load_profiles[0:n_hours], net_base, "DC OPF")
+    hour = pd.Timestamp(load_profiles.index[n_hours - 1])
+    plot_power_flow_static(
+        net_base,
+        title=f"Baseline power flow in the intact network ({hour:%Y-%m-%d %H:%M} UTC)",
+    )
+
+
+def run_scenario(
+    name,
+    folder_basename,
+    load_profiles,
+    flood_region=None,
+    failed_substation=None,
+    countries_to_filter="SI",
+    verbose=False,
+    show_power_flow=False,
+    event_hour=None,
+):
+    """
+    Run one hazard scenario on a freshly loaded network and summarise it.
+
+    Parameters
+    ----------
+    name : str
+        Scenario label, used as figure title and table column.
+    flood_region : str, optional
+        "upper", "middle", "lower" or "all" to flood that part of the Sava.
+    failed_substation : str or list of str, optional
+        Substation(s) disabled by a landslide. Combined with ``flood_region``
+        this gives the compound scenario.
+    show_power_flow : bool
+        If True, also show the map of the rerouted power flow (bus voltage
+        and line loading) below the map of the change in line loading.
+    event_hour : int, optional
+        Hour at which a landslide on its own hits (default
+        ``SPOF_START_HOUR``). Use ``flood_start_hour(region)`` to let it hit
+        at the same moment as the flood it is compared with. Floods always
+        follow ``FLOOD_EVENTS``.
+
+    Returns
+    -------
+    pd.Series
+        Key indicators (see ``risk_assesment.scenario_summary``).
+    """
+    if flood_region is None and failed_substation is None:
+        raise ValueError("Give a flood_region, a failed_substation or both.")
+
+    net = load_network(folder_basename)
+    args = (
+        net,
+        folder_basename,
+        countries_to_filter,
+        pd,
+        load_profiles,
+        None,  # pf_res_plotly (interactive plot not used)
+        time_series_calculations,
+    )
+
+    if flood_region is None:
+        output_file = "DC_OPF_results_SPOF.xlsx"
+        single_point_of_failure(
+            *args,
+            disrupted_node_names=failed_substation,
+            output_file=output_file,
+            verbose=verbose,
+            suptitle=name,
+            show_power_flow=show_power_flow,
+            start_hour=SPOF_START_HOUR if event_hour is None else event_hour,
+        )
+    else:
+        region = flood_region if flood_region in FLOOD_EVENTS else "all"
+        output_file = FLOOD_OUTPUT_FILES[region]
+        if failed_substation is not None:
+            output_file = output_file.replace("DC_OPF_results_", "DC_OPF_results_compound_")
+        run_predefined_simulation(
+            *args,
+            regions=region,
+            disrupted_node_names=failed_substation,
+            output_file=output_file,
+            verbose=verbose,
+            suptitle=name,
+            show_power_flow=show_power_flow,
+        )
+
+    summary = scenario_summary(net, output_file, reference_file_for(output_file))
+    summary.name = name
+    gens = summary.attrs.get("generators_on_disconnected_buses", [])
+    print(f"Generators on disconnected buses: {', '.join(gens) if gens else 'none'}")
+    return summary
